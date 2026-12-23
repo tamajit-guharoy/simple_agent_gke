@@ -1,0 +1,85 @@
+{
+  "eval_set_id": "simple_agent_golden",
+  "name": "simple_agent golden set",
+  "description": "Expected tool calls and answers for simple_agent.",
+  "eval_cases": [
+    {
+      "eval_id": "weather_london",
+      "conversation": [
+        {
+          "invocation_id": "weather_london-1",
+          "user_content": {"role": "user", "parts": [{"text": "What's the weather in London?"}]},
+          "final_response": {"role": "model", "parts": [{"text": "The weather in London is cloudy with a temperature of 15°C."}]},
+          "intermediate_data": {
+            "tool_uses": [{"name": "get_weather", "args": {"city": "London"}}]
+          }
+        }
+      ],
+      "session_input": {"app_name": "simple_agent", "user_id": "golden_user", "state": {}}
+    },
+    {
+      "eval_id": "weather_unknown_city",
+      "conversation": [
+        {
+          "invocation_id": "weather_unknown_city-1",
+          "user_content": {"role": "user", "parts": [{"text": "How is the weather in Atlantis?"}]},
+          "final_response": {"role": "model", "parts": [{"text": "Weather information for 'Atlantis' is not available."}]},
+          "intermediate_data": {
+            "tool_uses": [{"name": "get_weather", "args": {"city": "Atlantis"}}]
+          }
+        }
+      ],
+      "session_input": {"app_name": "simple_agent", "user_id": "golden_user", "state": {}}
+    },
+    {
+      "eval_id": "convert_usd_to_eur",
+      "conversation": [
+        {
+          "invocation_id": "convert_usd_to_eur-1",
+          "user_content": {"role": "user", "parts": [{"text": "Convert 100 USD to EUR"}]},
+          "final_response": {"role": "model", "parts": [{"text": "100 USD is 92.00 EUR."}]},
+          "intermediate_data": {
+            "tool_uses": [{"name": "convert_currency", "args": {"amount": 100, "from_currency": "USD", "to_currency": "EUR"}}]
+          }
+        }
+      ],
+      "session_input": {"app_name": "simple_agent", "user_id": "golden_user", "state": {}}
+    },
+    {
+      "eval_id": "tip_15_percent",
+      "conversation": [
+        {
+          "invocation_id": "tip_15_percent-1",
+          "user_content": {"role": "user", "parts": [{"text": "What is a 15% tip on an $80 bill?"}]},
+          "final_response": {"role": "model", "parts": [{"text": "The tip is $12.00 and the total is $92.00."}]},
+          "intermediate_data": {
+            "tool_uses": [{"name": "calculate_tip", "args": {"bill_amount": 80, "tip_percent": 15}}]
+          }
+        }
+      ],
+      "session_input": {"app_name": "simple_agent", "user_id": "golden_user", "state": {}}
+    },
+    {
+      "eval_id": "multi_turn_weather_then_currency",
+      "conversation": [
+        {
+          "invocation_id": "multi_turn-1",
+          "user_content": {"role": "user", "parts": [{"text": "Weather in Tokyo?"}]},
+          "final_response": {"role": "model", "parts": [{"text": "The weather in Tokyo is rainy with a temperature of 18°C."}]},
+          "intermediate_data": {
+            "tool_uses": [{"name": "get_weather", "args": {"city": "Tokyo"}}]
+          }
+        },
+        {
+          "invocation_id": "multi_turn-2",
+          "user_content": {"role": "user", "parts": [{"text": "And how many JPY is 10 USD?"}]},
+          "final_response": {"role": "model", "parts": [{"text": "10 USD is 1500.00 JPY."}]},
+          "intermediate_data": {
+            "tool_uses": [{"name": "convert_currency", "args": {"amount": 10, "from_currency": "USD", "to_currency": "JPY"}}]
+          }
+        }
+      ],
+      "session_input": {"app_name": "simple_agent", "user_id": "golden_user", "state": {}}
+    }
+  ]
+}

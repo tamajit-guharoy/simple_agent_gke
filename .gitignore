@@ -1,0 +1,9 @@
+.env
+**/.env
+.venv/
+__pycache__/
+*.pyc
+.adk/
+.pytest_cache/
+*.evalset_result.json
+test-results/

@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: simple-agent
+  namespace: simple-agent
+  labels:
+    app: simple-agent
+spec:
+  replicas: 1   # adk web keeps sessions in the pod; keep 1 replica for the dev UI
+  selector:
+    matchLabels:
+      app: simple-agent
+  template:
+    metadata:
+      labels:
+        app: simple-agent
+    spec:
+      containers:
+        - name: simple-agent
+          # IMAGE_URI is replaced at deploy time (by CI, or by the sed command in the README).
+          image: IMAGE_URI
+          ports:
+            - containerPort: 8000
+          env:
+            - name: GOOGLE_GENAI_USE_ENTERPRISE
+              value: "FALSE"
+            - name: GOOGLE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: simple-agent-secrets
+                  key: GOOGLE_API_KEY
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false

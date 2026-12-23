@@ -1,0 +1,14 @@
+# Internal only. Reach the UI with:
+#   kubectl -n simple-agent port-forward svc/simple-agent 8080:80
+apiVersion: v1
+kind: Service
+metadata:
+  name: simple-agent
+  namespace: simple-agent
+spec:
+  type: ClusterIP
+  selector:
+    app: simple-agent
+  ports:
+    - port: 80
+      targetPort: 8000

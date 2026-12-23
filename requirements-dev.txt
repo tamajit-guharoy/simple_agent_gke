@@ -1,0 +1,4 @@
+-r requirements.txt
+google-adk[eval]==2.17.1
+pytest>=8
+python-dotenv>=1.0

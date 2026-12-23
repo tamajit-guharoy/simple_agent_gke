@@ -1,0 +1,17 @@
+# OPTIONAL: exposes adk web on a public IP. adk web has NO authentication,
+# so restrict who can reach it: replace the range below with your own IP/32.
+# Not applied by CI. Apply manually:  kubectl apply -f k8s/service-public.example.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: simple-agent-public
+  namespace: simple-agent
+spec:
+  type: LoadBalancer
+  loadBalancerSourceRanges:
+    - 203.0.113.10/32   # <-- your public IP
+  selector:
+    app: simple-agent
+  ports:
+    - port: 80
+      targetPort: 8000
