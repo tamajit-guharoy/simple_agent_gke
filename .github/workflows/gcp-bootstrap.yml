@@ -1,0 +1,162 @@
+# One-time Google Cloud setup for simple_agent, run by hand from the Actions tab.
+#
+# Creates (and skips anything that already exists, so it is safe to re-run):
+#   - the required Google Cloud APIs
+#   - Artifact Registry Docker repository        (where ci-cd pushes the image)
+#   - GKE Autopilot cluster                       (where ci-cd deploys)
+#   - service account github-deployer             (what ci-cd acts as)
+#   - Workload Identity Federation pool+provider  (keyless sign-in for ci-cd,
+#                                                  trusted for THIS repository only)
+#
+# Needs one secret, GCP_BOOTSTRAP_SA_KEY: a JSON key of a service account with the
+# Owner role on the project (see README, section 6). Delete the key afterwards:
+# ci-cd.yml does not use it.
+name: gcp-bootstrap
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_id:
+        description: "Google Cloud project ID"
+        default: "my-projectpoc-518622"
+        required: true
+      region:
+        description: "Region for the registry and the cluster"
+        default: "us-central1"
+        required: true
+      gar_repo:
+        description: "Artifact Registry repository name"
+        default: "agents"
+        required: true
+      cluster:
+        description: "GKE Autopilot cluster name"
+        default: "simple-agent-cluster"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45   # creating an Autopilot cluster takes about 5-15 minutes
+    env:
+      PROJECT_ID: ${{ inputs.project_id }}
+      REGION: ${{ inputs.region }}
+      GAR_REPO: ${{ inputs.gar_repo }}
+      CLUSTER: ${{ inputs.cluster }}
+      GITHUB_REPO: ${{ github.repository }}   # e.g. tamajit-guharoy/simple_agent_gke
+      DEPLOYER_SA_NAME: github-deployer
+      POOL: github
+      PROVIDER: github-provider
+    steps:
+      - name: Check the bootstrap key is set
+        env:
+          KEY: ${{ secrets.GCP_BOOTSTRAP_SA_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::Secret GCP_BOOTSTRAP_SA_KEY is not set. See README section 6.1."
+            exit 1
+          fi
+
+      - name: Authenticate with the bootstrap key
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_BOOTSTRAP_SA_KEY }}
+          project_id: ${{ inputs.project_id }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Enable APIs
+        run: |
+          gcloud config set project "$PROJECT_ID"
+          gcloud services enable \
+            cloudresourcemanager.googleapis.com \
+            iam.googleapis.com \
+            iamcredentials.googleapis.com \
+            sts.googleapis.com \
+            artifactregistry.googleapis.com \
+            container.googleapis.com
+
+      - name: Artifact Registry repository
+        run: |
+          if gcloud artifacts repositories describe "$GAR_REPO" --location="$REGION" >/dev/null 2>&1; then
+            echo "Repository $GAR_REPO already exists."
+          else
+            gcloud artifacts repositories create "$GAR_REPO" \
+              --repository-format=docker --location="$REGION" \
+              --description="ADK agent images"
+          fi
+
+      - name: GKE Autopilot cluster
+        run: |
+          if gcloud container clusters describe "$CLUSTER" --location="$REGION" >/dev/null 2>&1; then
+            echo "Cluster $CLUSTER already exists."
+          else
+            gcloud container clusters create-auto "$CLUSTER" --location="$REGION"
+          fi
+
+      - name: Let cluster nodes pull images
+        run: |
+          PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+          gcloud artifacts repositories add-iam-policy-binding "$GAR_REPO" --location="$REGION" \
+            --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+            --role=roles/artifactregistry.reader --condition=None >/dev/null
+
+      - name: Deployer service account for ci-cd
+        run: |
+          SA="${DEPLOYER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+          if ! gcloud iam service-accounts describe "$SA" >/dev/null 2>&1; then
+            gcloud iam service-accounts create "$DEPLOYER_SA_NAME" --display-name="GitHub Actions deployer"
+            sleep 10   # new service accounts take a moment to become usable in IAM bindings
+          fi
+          for ROLE in roles/artifactregistry.writer roles/container.developer; do
+            gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+              --member="serviceAccount:$SA" --role="$ROLE" --condition=None >/dev/null
+            echo "Granted $ROLE to $SA"
+          done
+
+      - name: Workload Identity Federation (keyless sign-in for this repository)
+        run: |
+          PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+          SA="${DEPLOYER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+
+          if ! gcloud iam workload-identity-pools describe "$POOL" --location=global >/dev/null 2>&1; then
+            gcloud iam workload-identity-pools create "$POOL" --location=global --display-name="GitHub"
+          fi
+
+          if ! gcloud iam workload-identity-pools providers describe "$PROVIDER" \
+                 --location=global --workload-identity-pool="$POOL" >/dev/null 2>&1; then
+            gcloud iam workload-identity-pools providers create-oidc "$PROVIDER" \
+              --location=global --workload-identity-pool="$POOL" \
+              --display-name="GitHub Actions" \
+              --issuer-uri="https://token.actions.githubusercontent.com" \
+              --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
+              --attribute-condition="assertion.repository=='${GITHUB_REPO}'"
+          fi
+
+          gcloud iam service-accounts add-iam-policy-binding "$SA" \
+            --role=roles/iam.workloadIdentityUser \
+            --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/attribute.repository/${GITHUB_REPO}" \
+            >/dev/null
+
+          echo "WIF_PROVIDER=projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/providers/${PROVIDER}" >> "$GITHUB_ENV"
+          echo "WIF_SERVICE_ACCOUNT=$SA" >> "$GITHUB_ENV"
+
+      - name: Next steps
+        run: |
+          {
+            echo "## Google Cloud setup done"
+            echo
+            echo "Add **one** repository **variable** (Settings → Secrets and variables → Actions → **Variables** → New repository variable):"
+            echo
+            echo "| Name | Value |"
+            echo "|---|---|"
+            echo "| \`WIF_PROVIDER\` | \`$WIF_PROVIDER\` |"
+            echo
+            echo "ci-cd.yml already defaults to: project \`$PROJECT_ID\`, region \`$REGION\`, registry \`$GAR_REPO\`, cluster \`$CLUSTER\`, service account \`$WIF_SERVICE_ACCOUNT\`."
+            echo "If you changed any of these inputs, also add it as a variable: GCP_PROJECT_ID, GCP_REGION, GAR_REPO, GKE_CLUSTER, GKE_LOCATION, WIF_SERVICE_ACCOUNT."
+            echo
+            echo "Then re-run **ci-cd** (or push to main). Afterwards, delete the bootstrap key in the Cloud Console and the \`GCP_BOOTSTRAP_SA_KEY\` secret."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"

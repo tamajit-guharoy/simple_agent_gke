@@ -15,12 +15,13 @@ concurrency:
 
 env:
   IMAGE_NAME: simple-agent
-  # Non-secret settings live in repository *variables* (Settings > Secrets and variables > Actions > Variables).
-  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-  REGION: ${{ vars.GCP_REGION }}             # e.g. us-central1 (Artifact Registry location)
-  GAR_REPO: ${{ vars.GAR_REPO }}             # e.g. agents
-  GKE_CLUSTER: ${{ vars.GKE_CLUSTER }}       # e.g. simple-agent-cluster
-  GKE_LOCATION: ${{ vars.GKE_LOCATION }}     # e.g. us-central1
+  # Non-secret settings. A repository *variable* with the same name overrides each default
+  # (Settings > Secrets and variables > Actions > Variables). Defaults match gcp-bootstrap.yml.
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID || 'my-projectpoc-518622' }}
+  REGION: ${{ vars.GCP_REGION || 'us-central1' }}            # Artifact Registry location
+  GAR_REPO: ${{ vars.GAR_REPO || 'agents' }}
+  GKE_CLUSTER: ${{ vars.GKE_CLUSTER || 'simple-agent-cluster' }}
+  GKE_LOCATION: ${{ vars.GKE_LOCATION || 'us-central1' }}
 
 jobs:
   test:
@@ -90,7 +91,8 @@ jobs:
   build-and-deploy:
     name: Build, push to Artifact Registry, deploy to GKE
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Skipped (not failed) until gcp-bootstrap has run and the WIF_PROVIDER variable is set.
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.WIF_PROVIDER != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -102,7 +104,7 @@ jobs:
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.WIF_PROVIDER }}
-          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT || format('github-deployer@{0}.iam.gserviceaccount.com', env.PROJECT_ID) }}
 
       - uses: google-github-actions/setup-gcloud@v2
 
