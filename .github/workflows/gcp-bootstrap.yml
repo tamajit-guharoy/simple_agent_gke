@@ -135,10 +135,23 @@ jobs:
               --attribute-condition="assertion.repository=='${GITHUB_REPO}'"
           fi
 
-          gcloud iam service-accounts add-iam-policy-binding "$SA" \
-            --role=roles/iam.workloadIdentityUser \
-            --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/attribute.repository/${GITHUB_REPO}" \
-            >/dev/null
+          # A service account created moments ago can briefly answer PERMISSION_DENIED
+          # ("or it may not exist") until it has propagated, so retry for ~2 minutes.
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if gcloud iam service-accounts add-iam-policy-binding "$SA" \
+                 --role=roles/iam.workloadIdentityUser \
+                 --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/attribute.repository/${GITHUB_REPO}" \
+                 >/dev/null; then
+              echo "Allowed ${GITHUB_REPO} to act as $SA"
+              break
+            fi
+            if [ "$attempt" -eq 8 ]; then
+              echo "::error::Could not grant roles/iam.workloadIdentityUser on $SA"
+              exit 1
+            fi
+            echo "Not ready yet (attempt $attempt/8), retrying in 15s..."
+            sleep 15
+          done
 
           echo "WIF_PROVIDER=projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/providers/${PROVIDER}" >> "$GITHUB_ENV"
           echo "WIF_SERVICE_ACCOUNT=$SA" >> "$GITHUB_ENV"
