@@ -310,7 +310,7 @@ Until `WIF_PROVIDER` is set, the `build-and-deploy` job is **skipped** (shown gr
 | Name | Value |
 |---|---|
 | `GOOGLE_API_KEY` | your Gemini API key. CI uses it for the golden set and writes it into the cluster's `simple-agent-secrets` Secret |
-| `GCP_BOOTSTRAP_SA_KEY` | only for `gcp-bootstrap.yml` (6.1/6.2); delete it after the bootstrap |
+| `GCP_BOOTSTRAP_SA_KEY` | only for `gcp-bootstrap.yml` (6.1/6.2) and `gcp-decommission.yml` (12.1); delete it when not in use |
 
 Then push:
 ```bash
@@ -445,10 +445,55 @@ With text on, anyone with Trace or Logging access to the project can read the us
 
 ## 12. Clean up
 
+### 12.1 With GitHub Actions (recommended): `gcp-decommission`
+
+`.github/workflows/gcp-decommission.yml` deletes everything this project created in Google
+Cloud. It runs only when started by hand, signs in with the `GCP_BOOTSTRAP_SA_KEY` secret
+(as `gcp-bootstrap` does), and is safe by default:
+
+1. **Dry run.** GitHub → **Actions** → **gcp-decommission** → **Run workflow**, leave
+   **dry_run** ticked. The run summary lists each resource as *exists* or *missing*;
+   nothing is deleted.
+2. **Real run.** Run it again with **dry_run** unticked and **confirm_project** set to the
+   project ID (`my-projectpoc-518622`). If the two don't match, the run stops before
+   deleting anything. Takes about 10–15 minutes, mostly the cluster.
+3. **Check.** Run the dry run once more: every resource should show as missing.
+
+| Deleted | Notes |
+|---|---|
+| GKE cluster `simple-agent-cluster` | with the namespace, pods, Services and Kubernetes Secrets |
+| Cloud SQL `simple-agent-pg` | the `adk_sessions` database, user `adk` and **all backups**: stored chat sessions are gone for good |
+| Secret `simple-agent-db-password` | |
+| Artifact Registry `agents` | all images |
+| Service accounts `simple-agent-runtime`, `github-deployer` | their project IAM bindings are removed first |
+| Workload Identity pool `github` / provider `github-provider` | Google keeps them soft-deleted for 30 days; `gcp-bootstrap` undeletes them if you rebuild within that time |
+
+**Kept:** enabled APIs (free), Cloud Trace spans and log entries (can't be deleted; they
+expire with their retention, 30 days by default), the `github-bootstrap` service account
+the workflow signs in with, and your Gemini API key.
+
+**Afterwards, by hand** (also listed in the run summary):
+
+- GitHub → Settings → Secrets and variables → Actions: delete the variable `WIF_PROVIDER`
+  (so `ci-cd` skips the deploy job instead of failing) and the secret `GCP_BOOTSTRAP_SA_KEY`.
+- GitHub → Settings → Environments: delete the empty `WIF_PROVIDER` and `GCP_PROJECT_ID`
+  environments.
+- Cloud Console → IAM → Service accounts: delete `github-bootstrap` and its keys.
+
+**Rebuilding later:** create a bootstrap key again (section 6.1), run `gcp-bootstrap`, set
+`WIF_PROVIDER`, then run `ci-cd`. Note that Cloud SQL keeps a deleted instance's name
+reserved for up to a week, so `gcp-bootstrap` can fail to create `simple-agent-pg` during
+that time; wait, or set a different `SQL_INSTANCE` name in both workflows.
+
+### 12.2 By hand
+
 ```bash
+gcloud container clusters delete simple-agent-cluster --location=us-central1
 gcloud sql instances delete simple-agent-pg          # sessions database (~$10/month while it exists)
 gcloud secrets delete simple-agent-db-password
-kubectl delete namespace simple-agent
-gcloud container clusters delete $CLUSTER --location=$REGION
-gcloud artifacts repositories delete $GAR_REPO --location=$REGION
+gcloud artifacts repositories delete agents --location=us-central1
+gcloud iam service-accounts delete simple-agent-runtime@my-projectpoc-518622.iam.gserviceaccount.com
+gcloud iam service-accounts delete github-deployer@my-projectpoc-518622.iam.gserviceaccount.com
+gcloud iam workload-identity-pools providers delete github-provider --location=global --workload-identity-pool=github
+gcloud iam workload-identity-pools delete github --location=global
 ```

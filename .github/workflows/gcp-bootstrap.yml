@@ -139,12 +139,23 @@ jobs:
           PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
           SA="${DEPLOYER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 
-          if ! gcloud iam workload-identity-pools describe "$POOL" --location=global >/dev/null 2>&1; then
+          # gcp-decommission.yml soft-deletes the pool and provider (kept 30 days, names stay
+          # taken), so undelete them instead of creating them when found in state DELETED.
+          POOL_STATE=$(gcloud iam workload-identity-pools describe "$POOL" --location=global \
+                         --format='value(state)' 2>/dev/null || true)
+          if [ -z "$POOL_STATE" ]; then
             gcloud iam workload-identity-pools create "$POOL" --location=global --display-name="GitHub"
+          elif [ "$POOL_STATE" = "DELETED" ]; then
+            gcloud iam workload-identity-pools undelete "$POOL" --location=global
           fi
 
-          if ! gcloud iam workload-identity-pools providers describe "$PROVIDER" \
-                 --location=global --workload-identity-pool="$POOL" >/dev/null 2>&1; then
+          PROVIDER_STATE=$(gcloud iam workload-identity-pools providers describe "$PROVIDER" \
+                             --location=global --workload-identity-pool="$POOL" \
+                             --format='value(state)' 2>/dev/null || true)
+          if [ "$PROVIDER_STATE" = "DELETED" ]; then
+            gcloud iam workload-identity-pools providers undelete "$PROVIDER" \
+              --location=global --workload-identity-pool="$POOL"
+          elif [ -z "$PROVIDER_STATE" ]; then
             gcloud iam workload-identity-pools providers create-oidc "$PROVIDER" \
               --location=global --workload-identity-pool="$POOL" \
               --display-name="GitHub Actions" \

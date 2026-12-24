@@ -1,0 +1,236 @@
+# Tears down every Google Cloud resource created for simple_agent by gcp-bootstrap.yml
+# and ci-cd.yml, to stop all costs. Run by hand from the Actions tab.
+#
+#   1. Run with dry_run = true (default): lists what exists and would be deleted.
+#   2. Run with dry_run = false and confirm_project = the project ID: deletes.
+#
+# Deletes: GKE cluster (namespace, pods, Kubernetes Secrets), Cloud SQL instance
+# (database, user, backups — no copy is kept), Secret Manager secret, Artifact Registry
+# repository (all images), service accounts simple-agent-runtime and github-deployer
+# with their project IAM bindings, Workload Identity Federation pool + provider.
+#
+# Keeps: enabled APIs, Cloud Trace spans and log entries (they expire with retention),
+# the manually created github-bootstrap service account, the Gemini API key.
+#
+# Needs the secret GCP_BOOTSTRAP_SA_KEY (Owner key, as for gcp-bootstrap.yml).
+name: gcp-decommission
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: only list what would be deleted"
+        type: boolean
+        default: true
+      confirm_project:
+        description: "To really delete (dry_run unticked), type the project ID"
+        required: false
+        default: ""
+      project_id:
+        description: "Google Cloud project ID"
+        default: "my-projectpoc-518622"
+        required: true
+      region:
+        description: "Region of the registry, cluster and Cloud SQL"
+        default: "us-central1"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gcp-decommission
+  cancel-in-progress: false
+
+jobs:
+  decommission:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45   # cluster deletion ~5-10 min, Cloud SQL ~2-5 min
+    env:
+      PROJECT_ID: ${{ inputs.project_id }}
+      REGION: ${{ inputs.region }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      CLUSTER: simple-agent-cluster
+      GAR_REPO: agents
+      SQL_INSTANCE: simple-agent-pg
+      DB_PASSWORD_SECRET: simple-agent-db-password
+      RUNTIME_SA_NAME: simple-agent-runtime
+      DEPLOYER_SA_NAME: github-deployer
+      POOL: github
+      PROVIDER: github-provider
+    steps:
+      - name: Check the bootstrap key is set
+        env:
+          KEY: ${{ secrets.GCP_BOOTSTRAP_SA_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::Secret GCP_BOOTSTRAP_SA_KEY is not set. It is needed to delete resources (README section 6.1)."
+            exit 1
+          fi
+
+      - name: Confirm deletion
+        id: confirm
+        env:
+          CONFIRM: ${{ inputs.confirm_project }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: nothing will be deleted."
+          elif [ "$CONFIRM" != "$PROJECT_ID" ]; then
+            echo "::error::dry_run is off, but confirm_project ('$CONFIRM') does not match project_id ('$PROJECT_ID'). Nothing was deleted."
+            exit 1
+          else
+            echo "Confirmed: deleting simple_agent resources in $PROJECT_ID."
+            echo "ok=true" >> "$GITHUB_OUTPUT"   # the only thing that enables the delete steps
+          fi
+
+      - name: Authenticate with the bootstrap key
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_BOOTSTRAP_SA_KEY }}
+          project_id: ${{ inputs.project_id }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Inventory
+        run: |
+          gcloud config set project "$PROJECT_ID" >/dev/null
+          RUNTIME_SA="${RUNTIME_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+          DEPLOYER_SA="${DEPLOYER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+          row() {  # row <label> <command...>: "exists" if the command succeeds
+            local label="$1"; shift
+            if "$@" >/dev/null 2>&1; then echo "| $label | exists |"; else echo "| $label | — (missing) |"; fi
+          }
+          wif_row() {  # soft-deleted pools/providers still answer describe; treat DELETED as missing
+            local label="$1"; shift
+            local state; state=$("$@" --format='value(state)' 2>/dev/null || true)
+            if [ -n "$state" ] && [ "$state" != "DELETED" ]; then echo "| $label | exists |"
+            elif [ "$state" = "DELETED" ]; then echo "| $label | — (soft-deleted) |"
+            else echo "| $label | — (missing) |"; fi
+          }
+          {
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "## Dry run: resources that a real run would delete"
+            else
+              echo "## Resources before deletion"
+            fi
+            echo
+            echo "| Resource | Status |"
+            echo "|---|---|"
+            row "GKE cluster \`$CLUSTER\` ($REGION)" gcloud container clusters describe "$CLUSTER" --location="$REGION"
+            row "Cloud SQL instance \`$SQL_INSTANCE\`" gcloud sql instances describe "$SQL_INSTANCE"
+            row "Secret \`$DB_PASSWORD_SECRET\`" gcloud secrets describe "$DB_PASSWORD_SECRET"
+            row "Artifact Registry \`$GAR_REPO\` ($REGION)" gcloud artifacts repositories describe "$GAR_REPO" --location="$REGION"
+            row "Service account \`$RUNTIME_SA\`" gcloud iam service-accounts describe "$RUNTIME_SA"
+            row "Service account \`$DEPLOYER_SA\`" gcloud iam service-accounts describe "$DEPLOYER_SA"
+            wif_row "WIF provider \`$PROVIDER\`" gcloud iam workload-identity-pools providers describe "$PROVIDER" --location=global --workload-identity-pool="$POOL"
+            wif_row "WIF pool \`$POOL\`" gcloud iam workload-identity-pools describe "$POOL" --location=global
+            echo
+            echo "Not deleted by this workflow: enabled APIs, Cloud Trace spans and log entries (they expire with retention), the \`github-bootstrap\` service account, the Gemini API key."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # ---- Deletions: run only when "Confirm deletion" set ok=true (real run, project typed).
+      # ---- !cancelled(): one failed delete doesn't skip the rest; the job still ends red.
+
+      - name: Delete GKE cluster (namespace, pods, Kubernetes Secrets)
+        if: ${{ !cancelled() && steps.confirm.outputs.ok == 'true' }}
+        run: |
+          if gcloud container clusters describe "$CLUSTER" --location="$REGION" >/dev/null 2>&1; then
+            gcloud container clusters delete "$CLUSTER" --location="$REGION" --quiet
+            echo "Deleted cluster $CLUSTER."
+          else
+            echo "Cluster $CLUSTER not found; skipping."
+          fi
+
+      - name: Delete Cloud SQL instance (database, user, backups)
+        if: ${{ !cancelled() && steps.confirm.outputs.ok == 'true' }}
+        run: |
+          if gcloud sql instances describe "$SQL_INSTANCE" >/dev/null 2>&1; then
+            gcloud sql instances delete "$SQL_INSTANCE" --quiet
+            echo "Deleted Cloud SQL instance $SQL_INSTANCE."
+          else
+            echo "Cloud SQL instance $SQL_INSTANCE not found; skipping."
+          fi
+
+      - name: Delete DB password secret
+        if: ${{ !cancelled() && steps.confirm.outputs.ok == 'true' }}
+        run: |
+          if gcloud secrets describe "$DB_PASSWORD_SECRET" >/dev/null 2>&1; then
+            gcloud secrets delete "$DB_PASSWORD_SECRET" --quiet
+            echo "Deleted secret $DB_PASSWORD_SECRET."
+          else
+            echo "Secret $DB_PASSWORD_SECRET not found; skipping."
+          fi
+
+      - name: Delete Artifact Registry repository (all images)
+        if: ${{ !cancelled() && steps.confirm.outputs.ok == 'true' }}
+        run: |
+          if gcloud artifacts repositories describe "$GAR_REPO" --location="$REGION" >/dev/null 2>&1; then
+            gcloud artifacts repositories delete "$GAR_REPO" --location="$REGION" --quiet
+            echo "Deleted repository $GAR_REPO."
+          else
+            echo "Repository $GAR_REPO not found; skipping."
+          fi
+
+      - name: Remove IAM bindings and delete service accounts
+        if: ${{ !cancelled() && steps.confirm.outputs.ok == 'true' }}
+        run: |
+          remove_and_delete() {  # remove_and_delete <sa-email> <role...>
+            local sa="$1"; shift
+            for role in "$@"; do
+              # Remove before deleting the account, so no "deleted:serviceAccount:..." entries linger.
+              if gcloud projects remove-iam-policy-binding "$PROJECT_ID" \
+                   --member="serviceAccount:$sa" --role="$role" --all >/dev/null 2>&1; then
+                echo "Removed $role from $sa"
+              else
+                echo "No $role binding for $sa; skipping."
+              fi
+            done
+            if gcloud iam service-accounts describe "$sa" >/dev/null 2>&1; then
+              gcloud iam service-accounts delete "$sa" --quiet
+              echo "Deleted service account $sa."
+            else
+              echo "Service account $sa not found; skipping."
+            fi
+          }
+          remove_and_delete "${RUNTIME_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
+            roles/cloudsql.client roles/cloudtrace.agent roles/logging.logWriter \
+            roles/monitoring.metricWriter roles/telemetry.tracesWriter
+          remove_and_delete "${DEPLOYER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
+            roles/artifactregistry.writer roles/container.developer
+
+      - name: Delete Workload Identity Federation provider and pool
+        if: ${{ !cancelled() && steps.confirm.outputs.ok == 'true' }}
+        run: |
+          # Google keeps them soft-deleted for 30 days; gcp-bootstrap.yml undeletes them if re-run.
+          STATE=$(gcloud iam workload-identity-pools providers describe "$PROVIDER" \
+                    --location=global --workload-identity-pool="$POOL" --format='value(state)' 2>/dev/null || true)
+          if [ -n "$STATE" ] && [ "$STATE" != "DELETED" ]; then
+            gcloud iam workload-identity-pools providers delete "$PROVIDER" \
+              --location=global --workload-identity-pool="$POOL" --quiet
+            echo "Deleted provider $PROVIDER."
+          else
+            echo "Provider $PROVIDER not active; skipping."
+          fi
+          STATE=$(gcloud iam workload-identity-pools describe "$POOL" --location=global --format='value(state)' 2>/dev/null || true)
+          if [ -n "$STATE" ] && [ "$STATE" != "DELETED" ]; then
+            gcloud iam workload-identity-pools delete "$POOL" --location=global --quiet
+            echo "Deleted pool $POOL."
+          else
+            echo "Pool $POOL not active; skipping."
+          fi
+
+      - name: Next steps
+        if: ${{ always() && steps.confirm.outputs.ok == 'true' }}
+        run: |
+          {
+            echo "## Manual follow-ups"
+            echo
+            echo "1. GitHub → Settings → Secrets and variables → Actions → **Variables**: delete \`WIF_PROVIDER\` (ci-cd then skips the deploy job instead of failing)."
+            echo "2. Same page → **Secrets**: delete \`GCP_BOOTSTRAP_SA_KEY\` (and \`GOOGLE_API_KEY\` if you no longer need CI tests)."
+            echo "3. Settings → **Environments**: delete the empty \`WIF_PROVIDER\` and \`GCP_PROJECT_ID\` environments."
+            echo "4. Cloud Console → IAM → Service accounts: delete \`github-bootstrap\` (Owner) and its keys."
+            echo "5. Optional: run this workflow again as a dry run; every resource should show as missing."
+            echo
+            echo "To rebuild later: create a bootstrap key again, run **gcp-bootstrap**, set \`WIF_PROVIDER\`, run **ci-cd**."
+            echo "Cloud SQL keeps the name \`$SQL_INSTANCE\` reserved for up to a week after deletion, so a rebuild in that time needs a different instance name."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
