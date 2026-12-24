@@ -118,7 +118,9 @@ jobs:
         # Fail before building anything if gcp-bootstrap has not created the
         # database password yet (and granted this service account access to it).
         run: |
-          if ! gcloud secrets versions describe latest --secret="$DB_PASSWORD_SECRET" \
+          # "versions access" (not "describe"): roles/secretmanager.secretAccessor
+          # grants reading the value, but not describing the version.
+          if ! gcloud secrets versions access latest --secret="$DB_PASSWORD_SECRET" \
                  --project="$PROJECT_ID" >/dev/null 2>&1; then
             echo "::error::Secret Manager secret $DB_PASSWORD_SECRET not found or not readable. Run the gcp-bootstrap workflow first (it creates Cloud SQL and this secret)."
             exit 1
