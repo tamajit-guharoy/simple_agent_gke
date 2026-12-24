@@ -19,6 +19,21 @@ spec:
         - name: simple-agent
           # IMAGE_URI is replaced at deploy time (by CI, or by the sed command in the README).
           image: IMAGE_URI
+          # Same as the image's CMD, plus --allow_origins so the UI works through
+          # Cloud Shell Web Preview (port 8080). Without it, adk web answers
+          # 403 Forbidden to the proxied browser requests and the UI stays blank.
+          # Trade-off: browser requests from any Cloud Shell preview origin of
+          # this shape are accepted; the Service itself stays cluster-internal.
+          command: ["adk", "web"]
+          args:
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8000"
+            - "--no-reload"
+            - "--allow_origins"
+            - "regex:https://8080-cs-[a-z0-9-]+\\.cs-[a-z0-9-]+\\.cloudshell\\.dev"
+            - "/app/agents"
           ports:
             - containerPort: 8000
           env:

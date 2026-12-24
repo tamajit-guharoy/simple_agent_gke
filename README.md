@@ -363,7 +363,9 @@ kubectl -n simple-agent rollout status deployment/simple-agent
 gcloud container clusters get-credentials $CLUSTER --location=$REGION
 kubectl -n simple-agent port-forward svc/simple-agent 8080:80
 ```
-Then open **http://localhost:8080** and select **simple_agent** in the dropdown. Try "What's the weather in Tokyo?" or "Convert 10 USD to JPY". The **Trace** and **Events** tabs show each tool call.
+Then open **http://localhost:8080** and select **simple_agent** in the dropdown.
+
+**From Cloud Shell:** run the same port-forward in Cloud Shell, then click **Web Preview → Preview on port 8080**. This works because `k8s/deployment.yaml` starts `adk web` with `--allow_origins` matching Cloud Shell preview addresses (`https://8080-cs-….cs-….cloudshell.dev`). Without it, `adk web` answers **403 Forbidden** to requests that come through the Web Preview proxy, and the UI stays blank. Use port **8080**: other preview ports don't match the pattern. Try "What's the weather in Tokyo?" or "Convert 10 USD to JPY". The **Trace** and **Events** tabs show each tool call.
 
 **Optional public IP:** edit `k8s/service-public.example.yaml` and replace `203.0.113.10/32` with your own IP. Then:
 ```bash
