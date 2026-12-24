@@ -7,6 +7,11 @@
 #   - service account github-deployer             (what ci-cd acts as)
 #   - Workload Identity Federation pool+provider  (keyless sign-in for ci-cd,
 #                                                  trusted for THIS repository only)
+#   - Cloud SQL for PostgreSQL instance, database adk_sessions, user adk
+#                                                 (chat sessions survive pod restarts)
+#   - Secret Manager secret with the DB password (read by ci-cd, never printed)
+#   - service account simple-agent-runtime       (what the agent pod acts as: Cloud SQL
+#                                                  client, writes traces/logs/metrics)
 #
 # Needs one secret, GCP_BOOTSTRAP_SA_KEY: a JSON key of a service account with the
 # Owner role on the project (see README, section 6). Delete the key afterwards:
@@ -39,7 +44,7 @@ permissions:
 jobs:
   bootstrap:
     runs-on: ubuntu-latest
-    timeout-minutes: 45   # creating an Autopilot cluster takes about 5-15 minutes
+    timeout-minutes: 60   # an Autopilot cluster and a Cloud SQL instance take ~5-15 min each
     env:
       PROJECT_ID: ${{ inputs.project_id }}
       REGION: ${{ inputs.region }}
@@ -49,6 +54,13 @@ jobs:
       DEPLOYER_SA_NAME: github-deployer
       POOL: github
       PROVIDER: github-provider
+      SQL_INSTANCE: simple-agent-pg
+      SQL_DATABASE: adk_sessions
+      SQL_USER: adk
+      DB_PASSWORD_SECRET: simple-agent-db-password
+      RUNTIME_SA_NAME: simple-agent-runtime
+      K8S_NAMESPACE: simple-agent
+      K8S_SERVICE_ACCOUNT: simple-agent
     steps:
       - name: Check the bootstrap key is set
         env:
@@ -76,7 +88,13 @@ jobs:
             iamcredentials.googleapis.com \
             sts.googleapis.com \
             artifactregistry.googleapis.com \
-            container.googleapis.com
+            container.googleapis.com \
+            sqladmin.googleapis.com \
+            secretmanager.googleapis.com \
+            cloudtrace.googleapis.com \
+            telemetry.googleapis.com \
+            logging.googleapis.com \
+            monitoring.googleapis.com
 
       - name: Artifact Registry repository
         run: |
@@ -155,6 +173,87 @@ jobs:
 
           echo "WIF_PROVIDER=projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/providers/${PROVIDER}" >> "$GITHUB_ENV"
           echo "WIF_SERVICE_ACCOUNT=$SA" >> "$GITHUB_ENV"
+
+      - name: Cloud SQL for PostgreSQL (session store)
+        run: |
+          # Smallest shared-core instance (db-f1-micro needs the ENTERPRISE edition),
+          # zonal, 10 GB SSD, daily backups. Public IP but no authorized networks:
+          # only the Cloud SQL Auth Proxy (IAM + TLS) can connect.
+          if gcloud sql instances describe "$SQL_INSTANCE" >/dev/null 2>&1; then
+            echo "Cloud SQL instance $SQL_INSTANCE already exists."
+          else
+            gcloud sql instances create "$SQL_INSTANCE" \
+              --database-version=POSTGRES_16 --edition=ENTERPRISE --tier=db-f1-micro \
+              --region="$REGION" --availability-type=zonal \
+              --storage-type=SSD --storage-size=10 \
+              --backup-start-time=09:00 --quiet
+          fi
+          if gcloud sql databases describe "$SQL_DATABASE" --instance="$SQL_INSTANCE" >/dev/null 2>&1; then
+            echo "Database $SQL_DATABASE already exists."
+          else
+            gcloud sql databases create "$SQL_DATABASE" --instance="$SQL_INSTANCE"
+          fi
+
+      - name: DB password in Secret Manager + database user
+        run: |
+          if ! gcloud secrets describe "$DB_PASSWORD_SECRET" >/dev/null 2>&1; then
+            # Hex: safe inside a database URL without escaping.
+            openssl rand -hex 24 | tr -d '\n' | gcloud secrets create "$DB_PASSWORD_SECRET" \
+              --replication-policy=automatic --data-file=-
+            echo "Created secret $DB_PASSWORD_SECRET."
+          fi
+          DB_PASSWORD=$(gcloud secrets versions access latest --secret="$DB_PASSWORD_SECRET")
+          echo "::add-mask::$DB_PASSWORD"
+          # Create the user, or reset its password so it always matches the secret.
+          if gcloud sql users list --instance="$SQL_INSTANCE" --format='value(name)' | grep -qx "$SQL_USER"; then
+            gcloud sql users set-password "$SQL_USER" --instance="$SQL_INSTANCE" --password="$DB_PASSWORD" --quiet
+            echo "User $SQL_USER exists; password synced with the secret."
+          else
+            gcloud sql users create "$SQL_USER" --instance="$SQL_INSTANCE" --password="$DB_PASSWORD"
+          fi
+          # ci-cd (github-deployer) copies the password into a Kubernetes Secret.
+          gcloud secrets add-iam-policy-binding "$DB_PASSWORD_SECRET" \
+            --member="serviceAccount:${DEPLOYER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
+            --role=roles/secretmanager.secretAccessor --condition=None >/dev/null
+          echo "github-deployer may read $DB_PASSWORD_SECRET."
+
+      - name: Runtime service account for the agent pod (Cloud SQL + tracing)
+        run: |
+          SA="${RUNTIME_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+          if ! gcloud iam service-accounts describe "$SA" >/dev/null 2>&1; then
+            gcloud iam service-accounts create "$RUNTIME_SA_NAME" --display-name="simple-agent pod runtime"
+            sleep 10
+          fi
+          # Required roles: connect to Cloud SQL, write traces, logs and metrics.
+          for ROLE in roles/cloudsql.client roles/cloudtrace.agent \
+                      roles/logging.logWriter roles/monitoring.metricWriter; do
+            for attempt in 1 2 3 4 5 6; do
+              if gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+                   --member="serviceAccount:$SA" --role="$ROLE" --condition=None >/dev/null; then
+                echo "Granted $ROLE to $SA"; break
+              fi
+              [ "$attempt" -eq 6 ] && { echo "::error::Could not grant $ROLE"; exit 1; }
+              echo "Not ready yet, retrying in 15s..."; sleep 15
+            done
+          done
+          # OTLP traces endpoint (telemetry.googleapis.com). Not fatal if this role
+          # name is unavailable: roles/cloudtrace.agent above also covers trace writes.
+          gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+            --member="serviceAccount:$SA" --role=roles/telemetry.tracesWriter --condition=None >/dev/null \
+            && echo "Granted roles/telemetry.tracesWriter to $SA" \
+            || echo "::warning::Could not grant roles/telemetry.tracesWriter; relying on roles/cloudtrace.agent."
+
+          # Workload Identity: the pod's Kubernetes service account acts as $SA.
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if gcloud iam service-accounts add-iam-policy-binding "$SA" \
+                 --role=roles/iam.workloadIdentityUser \
+                 --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${K8S_NAMESPACE}/${K8S_SERVICE_ACCOUNT}]" \
+                 >/dev/null; then
+              echo "Kubernetes SA ${K8S_NAMESPACE}/${K8S_SERVICE_ACCOUNT} may act as $SA"; break
+            fi
+            [ "$attempt" -eq 8 ] && { echo "::error::Could not grant roles/iam.workloadIdentityUser on $SA"; exit 1; }
+            echo "Not ready yet (attempt $attempt/8), retrying in 15s..."; sleep 15
+          done
 
       - name: Next steps
         run: |

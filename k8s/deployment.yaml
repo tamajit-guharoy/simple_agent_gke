@@ -1,3 +1,6 @@
+# Placeholders filled in at deploy time (by ci-cd.yml, or the sed command in the README):
+#   IMAGE_URI, PROJECT_ID_VALUE, CLOUDSQL_INSTANCE_CONNECTION_NAME,
+#   ADK_CAPTURE_VALUE, OTEL_CAPTURE_VALUE
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,7 +9,9 @@ metadata:
   labels:
     app: simple-agent
 spec:
-  replicas: 1   # adk web keeps sessions in the pod; keep 1 replica for the dev UI
+  # Sessions live in Cloud SQL, so more replicas would also work. Note: adk web
+  # is a dev server, so one replica is plenty for the UI.
+  replicas: 1
   selector:
     matchLabels:
       app: simple-agent
@@ -15,15 +20,44 @@ spec:
       labels:
         app: simple-agent
     spec:
+      serviceAccountName: simple-agent
+      initContainers:
+        # Cloud SQL Auth Proxy as a native sidecar (restartPolicy: Always): it starts
+        # before the agent, keeps running beside it, and opens 127.0.0.1:5432 to the
+        # Cloud SQL instance using the pod's IAM identity (no IP allowlists, TLS).
+        - name: cloud-sql-proxy
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.28.4
+          restartPolicy: Always
+          args:
+            - "--port=5432"
+            - "--health-check"
+            - "--http-address=0.0.0.0"
+            - "--structured-logs"
+            - "CLOUDSQL_INSTANCE_CONNECTION_NAME"
+          startupProbe:
+            httpGet:
+              path: /startup
+              port: 9090
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
       containers:
         - name: simple-agent
-          # IMAGE_URI is replaced at deploy time (by CI, or by the sed command in the README).
+          # IMAGE_URI is replaced at deploy time.
           image: IMAGE_URI
-          # Same as the image's CMD, plus --allow_origins so the UI works through
-          # Cloud Shell Web Preview (port 8080). Without it, adk web answers
-          # 403 Forbidden to the proxied browser requests and the UI stays blank.
-          # Trade-off: browser requests from any Cloud Shell preview origin of
-          # this shape are accepted; the Service itself stays cluster-internal.
+          # Same as the image's CMD plus:
+          #  --session_service_uri: sessions in Cloud SQL Postgres (via the proxy above),
+          #    so they survive pod restarts and redeploys. $(DB_PASSWORD) is expanded by
+          #    Kubernetes from the env var below; ADK redacts it in its logs.
+          #  --otel_to_cloud: traces to Cloud Trace, logs to Cloud Logging.
+          #  --allow_origins: lets the UI work through Cloud Shell Web Preview (port 8080);
+          #    without it adk web answers 403 to proxied browser requests.
           command: ["adk", "web"]
           args:
             - "--host"
@@ -31,6 +65,9 @@ spec:
             - "--port"
             - "8000"
             - "--no-reload"
+            - "--session_service_uri"
+            - "postgresql+asyncpg://adk:$(DB_PASSWORD)@127.0.0.1:5432/adk_sessions"
+            - "--otel_to_cloud"
             - "--allow_origins"
             - "regex:https://8080-cs-[a-z0-9-]+\\.cs-[a-z0-9-]+\\.cloudshell\\.dev"
             - "/app/agents"
@@ -44,6 +81,21 @@ spec:
                 secretKeyRef:
                   name: simple-agent-secrets
                   key: GOOGLE_API_KEY
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: simple-agent-db
+                  key: DB_PASSWORD
+            # Project that receives traces and logs.
+            - name: GOOGLE_CLOUD_PROJECT
+              value: "PROJECT_ID_VALUE"
+            # Prompt/response text in traces and logs. Set from the GitHub variable
+            # TRACE_CAPTURE_CONTENT (default true): true -> "true"/"SPAN_AND_EVENT",
+            # false -> "false"/"NO_CONTENT" (timings, tokens and tool names are kept).
+            - name: ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS
+              value: "ADK_CAPTURE_VALUE"
+            - name: OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
+              value: "OTEL_CAPTURE_VALUE"
           resources:
             requests:
               cpu: 250m

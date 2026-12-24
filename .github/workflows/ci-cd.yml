@@ -22,6 +22,12 @@ env:
   GAR_REPO: ${{ vars.GAR_REPO || 'agents' }}
   GKE_CLUSTER: ${{ vars.GKE_CLUSTER || 'simple-agent-cluster' }}
   GKE_LOCATION: ${{ vars.GKE_LOCATION || 'us-central1' }}
+  SQL_INSTANCE: ${{ vars.SQL_INSTANCE || 'simple-agent-pg' }}   # Cloud SQL instance (sessions)
+  DB_PASSWORD_SECRET: simple-agent-db-password                 # Secret Manager secret (bootstrap)
+  RUNTIME_SA_NAME: simple-agent-runtime                        # Google SA the pod acts as
+  # Prompt/response text in Cloud Trace and Cloud Logging: "true" (default) or "false".
+  # Change the variable and re-run ci-cd to switch; the pod restarts with the new setting.
+  TRACE_CAPTURE_CONTENT: ${{ vars.TRACE_CAPTURE_CONTENT || 'true' }}
 
 jobs:
   test:
@@ -108,6 +114,16 @@ jobs:
 
       - uses: google-github-actions/setup-gcloud@v2
 
+      - name: Check the Cloud SQL setup exists
+        # Fail before building anything if gcp-bootstrap has not created the
+        # database password yet (and granted this service account access to it).
+        run: |
+          if ! gcloud secrets versions describe latest --secret="$DB_PASSWORD_SECRET" \
+                 --project="$PROJECT_ID" >/dev/null 2>&1; then
+            echo "::error::Secret Manager secret $DB_PASSWORD_SECRET not found or not readable. Run the gcp-bootstrap workflow first (it creates Cloud SQL and this secret)."
+            exit 1
+          fi
+
       - name: Configure Docker for Artifact Registry
         run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
 
@@ -134,6 +150,30 @@ jobs:
           kubectl -n simple-agent create secret generic simple-agent-secrets \
             --from-literal=GOOGLE_API_KEY="${GOOGLE_API_KEY}" \
             --dry-run=client -o yaml | kubectl apply -f -
-          sed "s|IMAGE_URI|${IMAGE_URI}|" k8s/deployment.yaml | kubectl apply -f -
+
+          # Create/refresh the DB password Secret from Secret Manager (never printed).
+          DB_PASSWORD=$(gcloud secrets versions access latest --secret="$DB_PASSWORD_SECRET" --project="$PROJECT_ID")
+          echo "::add-mask::$DB_PASSWORD"
+          kubectl -n simple-agent create secret generic simple-agent-db \
+            --from-literal=DB_PASSWORD="${DB_PASSWORD}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          # Pod identity: Kubernetes SA "simple-agent" acts as the Google SA below.
+          sed "s|RUNTIME_SA_EMAIL|${RUNTIME_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com|" \
+            k8s/serviceaccount.yaml | kubectl apply -f -
+
+          if [ "$TRACE_CAPTURE_CONTENT" = "false" ]; then
+            ADK_CAPTURE=false; OTEL_CAPTURE=NO_CONTENT
+          else
+            ADK_CAPTURE=true;  OTEL_CAPTURE=SPAN_AND_EVENT
+          fi
+          echo "Prompt/response text in traces: $TRACE_CAPTURE_CONTENT"
+
+          sed -e "s|IMAGE_URI|${IMAGE_URI}|" \
+              -e "s|PROJECT_ID_VALUE|${PROJECT_ID}|" \
+              -e "s|CLOUDSQL_INSTANCE_CONNECTION_NAME|${PROJECT_ID}:${REGION}:${SQL_INSTANCE}|" \
+              -e "s|ADK_CAPTURE_VALUE|${ADK_CAPTURE}|" \
+              -e "s|OTEL_CAPTURE_VALUE|${OTEL_CAPTURE}|" \
+              k8s/deployment.yaml | kubectl apply -f -
           kubectl apply -f k8s/service.yaml
           kubectl -n simple-agent rollout status deployment/simple-agent --timeout=300s
